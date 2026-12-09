@@ -94,6 +94,8 @@ for path in "$HOME" /tmp; do
   fi
 done
 if [[ -d /nix/store ]]; then ok "/nix/store present"; else bad "/nix/store missing"; fi
+# #!/bin/sh scripts (git hooks) need it on NixOS and FHS hosts alike
+if /bin/sh -c 'exit 0' 2>/dev/null; then ok "/bin/sh runs"; else bad "/bin/sh missing or broken"; fi
 if [[ ! -w "$SANDBOX" ]]; then ok "cfg is read-only"; else bad "cfg is writable"; fi
 
 ## Hide-by-omission: host paths that exist outside must be absent unless bound

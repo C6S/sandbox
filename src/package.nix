@@ -91,7 +91,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "sandbox";
-  version = "0.3.0";
+  version = "0.3.2";
   src = sandboxSrc;
 
   nativeBuildInputs = [ makeWrapper ];
