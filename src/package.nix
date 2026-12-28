@@ -1,13 +1,14 @@
 # The sandbox package: compiles the seccomp BPF filters from seccomp-gen.c and
-# installs sandbox.sh with the filter directory substituted in.
+# the Landlock helper landlock-exec.c, and installs sandbox.sh with the paths
+# of both substituted in.
 #
 # Both filters deny rarely-needed kernel-attack-surface syscalls (keyring, bpf,
-# userfaultfd, perf, module load, kexec, ptrace, ...) and the TIOCSTI/TIOCLINUX
-# terminal-injection ioctls. Rules return EPERM (not SIGKILL) so a blocked call
+# userfaultfd, io_uring, perf, module load, kexec, ptrace, ...), sockets of the
+# families AF_ALG and AF_VSOCK, and the TIOCSTI/TIOCLINUX terminal-injection
+# ioctls. Rules return EPERM (not SIGKILL) so a blocked call
 # is debuggable. The C is built natively for the host arch (nix picks the
-# builder's arch) and additionally covers that arch's co-resident 32-bit ABI
-# (i386+x32 on x86_64, arm on aarch64) so a compat syscall cannot bypass the
-# native rules. The build emits two blobs, selected by the `seccomp` config
+# builder's arch), and programs of its 32-bit ABIs are killed (SIGSYS) at their
+# first call. The build emits two blobs, selected by the `seccomp` config
 # var in .sandbox.cfg (the blob is "$seccomp.bpf"):
 #   default.bpf      - additionally blocks creation of new user namespaces
 #                      (via a CLONE_NEWUSER flag filter, so ordinary
@@ -91,7 +92,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "sandbox";
-  version = "0.4.0";
+  version = "0.5.0";
   src = sandboxSrc;
 
   nativeBuildInputs = [ makeWrapper ];
@@ -104,6 +105,7 @@ stdenv.mkDerivation {
     cc seccomp-gen.c -lseccomp -o gen
     ./gen default > default.bpf
     ./gen allow-userns > allow-userns.bpf
+    cc -Wall -Wextra -Werror landlock-exec.c -o landlock-exec
     runHook postBuild
   '';
 
@@ -118,9 +120,11 @@ stdenv.mkDerivation {
     install -Dm444 -t $out/share/sandbox default.bpf allow-userns.bpf default.cfg
     substituteInPlace $out/share/sandbox/default.cfg \
       --replace-fail '@sandboxSw@' ${sw}
+    install -Dm755 -t $out/libexec landlock-exec
     install -Dm755 sandbox.sh $out/bin/sandbox
     substituteInPlace $out/bin/sandbox \
       --replace-fail '@sandboxSeccompDir@' "$out/share/sandbox" \
+      --replace-fail '@sandboxLandlockExec@' "$out/libexec/landlock-exec" \
       --replace-fail '@sandboxDefaultCfg@' "$out/share/sandbox/default.cfg" \
       --replace-fail '@sandboxVersion@' "$version"
     wrapProgram $out/bin/sandbox \

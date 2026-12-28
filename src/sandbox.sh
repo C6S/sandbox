@@ -12,6 +12,10 @@ set -euo pipefail
 # seccomp=none (overridable in a .sandbox.cfg) disables filtering entirely.
 SECCOMP_DIR="@sandboxSeccompDir@"
 
+# Runs the command inside with the host's abstract unix sockets out of reach
+# (landlock-exec.c). Also substituted at build time.
+LANDLOCK_EXEC="@sandboxLandlockExec@"
+
 # Substituted with the package version at build time. When running straight
 # from a checkout the placeholder survives, and git describe reports the
 # last tag, or tag-commits-ghash[-dirty] when the tree has moved past it.
@@ -803,6 +807,15 @@ args+=( --setenv SANDBOX "$CFG" )
 [[ $# -ge 1 && "$1" == "--" ]] && shift
 [[ $# -ge 1 ]] || set -- "${SHELL:-zsh}"
 
+# Between bwrap and the command, as Landlock's rules can only be set by a
+# process for itself and its children. A private network has none of the
+# host's abstract sockets, so there is nothing to keep out.
+inner=()
+if [[ "$net" == "1" ]]; then
+  log "LANDLOCK: ENABLED" 6
+  inner=( "$LANDLOCK_EXEC" )
+fi
+
 # Resource caps. bwrap does namespaces and seccomp, not cgroups, so a cap can
 # only come from the cgroup the sandbox lands in: bwrap is launched inside a
 # transient systemd scope, where `limit` pairs become that scope's own
@@ -859,9 +872,9 @@ fi
 # "bwrap") survives only on the uncapped path.
 launch() {
   if (( ${#launcher[@]} )); then
-    exec "${launcher[@]}" bwrap "${args[@]}" -- "$@"
+    exec "${launcher[@]}" bwrap "${args[@]}" -- "${inner[@]}" "$@"
   fi
-  exec -a "$1" bwrap "${args[@]}" -- "$@"
+  exec -a "$1" bwrap "${args[@]}" -- "${inner[@]}" "$@"
 }
 
 # --show-command: print the fully assembled bwrap invocation instead of
@@ -869,7 +882,7 @@ launch() {
 # the seccomp filter from fd 10, so the redirection feeding it is printed
 # too, keeping the command runnable as-is.
 if [[ "$MODE" == "show-command" ]]; then
-  cmd="$(printf '%q ' "${launcher[@]}" bwrap "${args[@]}" -- "$@")"
+  cmd="$(printf '%q ' "${launcher[@]}" bwrap "${args[@]}" -- "${inner[@]}" "$@")"
   cmd="${cmd% }"
   if [[ -n "$SECCOMP_FILTER" ]]; then
     cmd+=" 10<$(printf '%q' "$SECCOMP_FILTER")"
@@ -885,7 +898,7 @@ for cmd in "${pre[@]}"; do
   eval "$cmd"
 done
 
-log "EXEC: ${launcher[*]} bwrap ${args[*]} -- $*" 7
+log "EXEC: ${launcher[*]} bwrap ${args[*]} -- ${inner[*]} $*" 7
 
 if [[ ${#post[@]} -eq 0 ]]; then
   launch "$@"

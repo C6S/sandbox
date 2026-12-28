@@ -3,7 +3,9 @@
 #include <errno.h>
 #include <unistd.h>
 #include <string.h>
+#include <stdio.h>
 #include <sys/ioctl.h> /* arch-correct TIOCSTI / TIOCLINUX */
+#include <sys/socket.h> /* AF_ALG / AF_VSOCK */
 #include <sched.h>     /* arch-correct CLONE_NEWUSER */
 
 /* Fallbacks only if the headers above don't define them; the header
@@ -25,21 +27,13 @@ int main(int argc, char **argv) {
   scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ALLOW);
   if (!ctx) return 1;
 
-  /* Cover the build arch's co-resident 32-bit ABI(s) too. Without this a
-     program could reach a denied syscall via a compat entry point (int
-     0x80 on x86_64, the 32-bit ARM ABI on aarch64) and bypass the native
-     rules, since a non-matching arch falls through to the default ALLOW.
-     These tokens are arch-specific, so add only what the build arch
-     exposes; other arches (riscv64, ppc64, s390x, ...) build native-only.
-     seccomp_rule_add (below) applies each rule to every configured arch,
-     skipping any arch where a given syscall does not exist. */
-
-#if defined(__x86_64__)
-  seccomp_arch_add(ctx, SCMP_ARCH_X86);
-  seccomp_arch_add(ctx, SCMP_ARCH_X32);
-#elif defined(__aarch64__)
-  seccomp_arch_add(ctx, SCMP_ARCH_ARM);
-#endif
+  /* The filter knows the build arch only, and kills whatever makes a call
+     through another ABI: 32-bit programs, and 64-bit ones that try i386's
+     int 0x80 or x32. Otherwise every rule would need a twin for them, and
+     some can't have one: i386 also makes sockets through socketcall(), whose
+     arguments a filter can't see. */
+  if (seccomp_attr_set(ctx, SCMP_FLTATR_ACT_BADARCH, SCMP_ACT_KILL_PROCESS))
+    return 1;
 
   const char *deny[] = {
     "add_key", "keyctl", "request_key",
@@ -51,6 +45,7 @@ int main(int argc, char **argv) {
     "iopl", "ioperm", "swapon", "swapoff", "acct",
     "settimeofday", "adjtimex", "clock_adjtime",
     "uselib", "personality", "_sysctl", "sysfs", "ustat", "nfsservctl",
+    "io_uring_setup", "io_uring_enter", "io_uring_register",
     NULL
   };
 
@@ -65,10 +60,22 @@ int main(int argc, char **argv) {
   seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(ioctl), 1,
                    SCMP_A1(SCMP_CMP_EQ, TIOCLINUX));
 
+  /* Socket families with no use in here: the kernel's crypto API, and
+     channels to a hypervisor or VMs. */
+  const int families[] = { AF_ALG, AF_VSOCK };
+  for (size_t i = 0; i < sizeof families / sizeof *families; i++) {
+    int rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(socket), 1,
+                              SCMP_A0(SCMP_CMP_EQ, families[i]));
+    if (rc < 0) {
+      fprintf(stderr, "socket family %d: %s\n", families[i], strerror(-rc));
+      return 1;
+    }
+  }
+
   if (!allow_userns) {
     /* Block new user namespaces without touching ordinary fork/threads:
        only match calls whose flags request CLONE_NEWUSER. This filters
-       arg 0 (flags), which holds for x86_64/i386/x32/arm/aarch64; a few
+       arg 0 (flags), which holds for x86_64/aarch64; a few
        arches (e.g. s390) put flags elsewhere, so strict userns blocking
        is only validated on the arches above. */
     seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(clone), 1,

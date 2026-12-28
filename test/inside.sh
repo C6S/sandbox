@@ -231,6 +231,9 @@ if command -v unshare >/dev/null; then
   elif [[ "$seccomp" == "allow-userns" ]]; then
     if unshare -U true 2>/dev/null; then ok "userns creation allowed"; else bad "userns creation blocked under allow-userns"; fi
     if unshare -rm true 2>/dev/null; then ok "mount ns allowed"; else bad "mount ns blocked under allow-userns"; fi
+    # Landlock forbids mounts to whoever it restricts in the file system; the
+    # scope alone must not
+    if unshare -rm mount -t tmpfs none /tmp 2>/dev/null; then ok "mounting in a mount ns allowed"; else bad "mounting in a mount ns blocked under allow-userns"; fi
   else # none
     if unshare -U true 2>/dev/null; then ok "userns creation allowed (no filter)"; else bad "userns blocked despite seccomp=none"; fi
   fi
@@ -254,6 +257,63 @@ sys.exit(ctypes.get_errno())
   else
     if [[ "$e" -eq 1 ]]; then ok "keyctl denied (EPERM)"; else bad "keyctl not denied (errno $e)"; fi
   fi
+
+  # io_uring_setup with a NULL params: EFAULT (14) unfiltered. Where the
+  # host's own kernel.io_uring_disabled denies it, that looks the same.
+  python3 -c '
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall(425, 1, None)  # __NR_io_uring_setup
+sys.exit(ctypes.get_errno())
+'
+  e=$?
+  if [[ "$seccomp" == "none" ]]; then
+    skip "io_uring check (no filter; errno $e)"
+  elif [[ "$e" -eq 1 ]]; then
+    ok "io_uring denied (EPERM)"
+  else
+    bad "io_uring not denied (errno $e)"
+  fi
+
+  # A kernel without the family says EAFNOSUPPORT (97), the filter EPERM
+  for family in 38:AF_ALG 40:AF_VSOCK; do
+    python3 -c '
+import socket, sys
+try:
+    socket.socket(int(sys.argv[1]), socket.SOCK_STREAM if sys.argv[1] == "40" else socket.SOCK_SEQPACKET)
+except OSError as e:
+    sys.exit(e.errno)
+' "${family%%:*}"
+    e=$?
+    if [[ "$seccomp" == "none" ]]; then
+      if [[ "$e" -ne 1 ]]; then ok "${family#*:} unfiltered (errno $e)"; else bad "${family#*:} EPERM despite seccomp=none"; fi
+    else
+      if [[ "$e" -eq 1 ]]; then ok "${family#*:} sockets denied (EPERM)"; else bad "${family#*:} sockets not denied (errno $e)"; fi
+    fi
+  done
+
+  # 32-bit calls, from this 64-bit process: getpid through int 0x80 and
+  # through x32. The filter kills it with SIGSYS, 128 + 31. Without one they
+  # work or fail, depending on what the kernel was built with.
+  for abi in i386 x32; do
+    # In a shell of its own, which is the one to report the kill
+    bash -c 'python3 -c "$1" "$2"; exit $?' _ '
+import ctypes, mmap, sys
+ctypes.CDLL(None).prctl(4, 0)  # PR_SET_DUMPABLE: no core dump on the host
+if sys.argv[1] == "x32":
+    ctypes.CDLL(None).syscall(ctypes.c_long(0x40000000 | 39))
+else:
+    page = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+    page.write(b"\xb8\x14\x00\x00\x00\xcd\x80\xc3")  # mov eax, 20; int 0x80; ret
+    ctypes.CFUNCTYPE(ctypes.c_int)(ctypes.addressof(ctypes.c_char.from_buffer(page)))()
+' "$abi" 2>/dev/null
+    e=$?
+    if [[ "$seccomp" == "none" ]]; then
+      if [[ "$e" -ne 159 ]]; then ok "$abi calls unfiltered (exit $e)"; else bad "$abi call killed despite seccomp=none"; fi
+    else
+      if [[ "$e" -eq 159 ]]; then ok "$abi calls killed (SIGSYS)"; else bad "$abi call not killed (exit $e)"; fi
+    fi
+  done
 
   # ioctl(TIOCSTI): 0 = injected (vulnerable), errno 1 = seccomp EPERM,
   # errno 5 = kernel EIO from dev.tty.legacy_tiocsti=0, 99 = no tty.
@@ -283,6 +343,20 @@ except OSError as e:
   esac
 else
   skip "syscall probes (need python3 on x86_64)"
+fi
+
+## Abstract unix sockets: the ones made in here have to keep working. That the
+## host's are out of reach takes a socket outside, so test/outside.sh has it.
+if command -v python3 >/dev/null; then
+  if python3 -c '
+import socket
+a, b = socket.socket(socket.AF_UNIX), socket.socket(socket.AF_UNIX)
+a.bind("\0sandbox-enforce-probe")
+a.listen()
+b.connect("\0sandbox-enforce-probe")
+'; then ok "own abstract sockets work"; else bad "own abstract sockets don't work"; fi
+else
+  skip "abstract socket check (no python3)"
 fi
 
 echo

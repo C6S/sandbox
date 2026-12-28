@@ -44,7 +44,7 @@ fi
 # feed the build.
 if [[ "$SANDBOX_BIN" == "$REPO/result/bin/sandbox" ]]; then
   built="$(stat -c %Y "$REPO/result")"
-  for file in "$REPO"/src/sandbox.sh "$REPO"/src/default.cfg "$REPO"/src/seccomp-gen.c "$REPO"/src/package.nix; do
+  for file in "$REPO"/src/sandbox.sh "$REPO"/src/default.cfg "$REPO"/src/seccomp-gen.c "$REPO"/src/landlock-exec.c "$REPO"/src/package.nix; do
     if [[ "$(stat -c %Y "$file")" -gt "$built" ]]; then
       echo "stale build: ${file#"$REPO"/} is newer than ./result - run nix build first (or set SANDBOX_BIN)" >&2
       exit 2
@@ -151,6 +151,45 @@ rw+=( "$DIR" )
 net=0
 EOF
 check "net-isolated: inside.sh passes" net-isolated
+if [[ "$("$SANDBOX_BIN" --show-command "$root/net-isolated" -- true)" != *landlock-exec* ]]; then
+  pass "net-isolated: no landlock helper"
+else
+  fail "net-isolated: landlock helper though there is nothing to keep out"
+fi
+
+## the host's abstract unix sockets are out of reach, though net=1 shares them
+if command -v python3 >/dev/null; then
+  abstract="sandbox-test-$$"
+  python3 -c '
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX)
+s.bind("\0" + sys.argv[1])
+s.listen()
+print("ready", flush=True)
+time.sleep(60)
+' "$abstract" >"$root/abstract-ready" &
+  listener=$!
+  until [[ -s "$root/abstract-ready" ]] || ! kill -0 "$listener" 2>/dev/null; do sleep 0.1; done
+  # Exits with the errno of connect(), 0 when it got through
+  connect='
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+sys.exit(s.connect_ex("\0" + sys.argv[1]))
+'
+  python3 -c "$connect" "$abstract"
+  rc_host=$?
+  in_sandbox defaults python3 -c "$connect" "$abstract" 2>/dev/null
+  rc=$?
+  kill "$listener"
+  wait "$listener" 2>/dev/null
+  if [[ "$rc_host" -eq 0 && "$rc" -eq 1 ]]; then
+    pass "defaults: host's abstract socket denied (EPERM)"
+  else
+    fail "defaults: host's abstract socket: errno $rc inside (want 1), $rc_host on the host (want 0)"
+  fi
+else
+  echo "skip: abstract socket check (no python3)"
+fi
 
 ## seccomp variants
 fixture allow-userns <<'EOF'
@@ -489,8 +528,8 @@ else
 fi
 if out="$("$SANDBOX_BIN" --show-command "$root/defaults" -- true)" \
    && grep -q -- '--unshare-all' <<<"$out" \
-   && [[ "$out" == "bwrap "*" --seccomp 10 "*" -- true 10<"* ]]; then
-  pass "show-command: prints bwrap invocation incl. seccomp fd"
+   && [[ "$out" == "bwrap "*" --seccomp 10 "*" -- /"*"/landlock-exec true 10<"* ]]; then
+  pass "show-command: prints bwrap invocation incl. seccomp fd and landlock"
 else
   fail "show-command: broken output"
 fi

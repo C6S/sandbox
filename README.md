@@ -285,13 +285,22 @@ kernel-attack-surface syscalls, the terminal-injection ioctls, mounts, and
 the creation of user namespaces; `allow-userns` drops the userns/mount rules
 for projects that need rootless podman or nested bubblewrap inside the
 sandbox. `none` disables filtering. Denied calls fail with `EPERM` rather
-than killing the process, so breakage is debuggable.
+than killing the process, so breakage is debuggable. The exception is 32-bit
+programs, which don't run under either filter: they die with "Bad system call".
 
 The filters are compiled at package build time with libseccomp, so a broken
 filter fails your build instead of silently launching unfiltered. Design
-details — profile contents, 32-bit ABI coverage, portability caveats — live
+details — profile contents, portability caveats — live
 in [AGENTS.md](AGENTS.md).
 
+## Landlock
+
+With `net=1` a sandbox shares the host's network, and with it the host's
+abstract unix sockets: those of X, and of any desktop app that uses one. They
+have no path, so no mount hides them. The command therefore starts through a
+small helper that sets a Landlock scope: abstract sockets made outside the
+sandbox can't be reached, its own keep working. This needs Linux 6.12; on an
+older kernel the sandbox warns and starts without it.
 
 ## Using from a Nix config
 

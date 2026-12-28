@@ -19,7 +19,8 @@ that doesn't belong in the user-facing README. Pending work lives in
 |---|---|
 | `src/sandbox.sh` | The wrapper: config discovery, toggles, fd-10 seccomp filter selection (`$seccomp.bpf`), bwrap invocation. |
 | `src/seccomp-gen.c` | libseccomp-based generator emitting `default.bpf` / `allow-userns.bpf`. |
-| `src/package.nix` | `stdenv.mkDerivation` recipe: compiles the generator, runs it, installs `sandbox.sh` with `@sandboxSeccompDir@` substituted, wraps PATH (bwrap/coreutils/zsh), shellchecks in `checkPhase`. |
+| `src/landlock-exec.c` | Helper that sets the Landlock scope and execs the command; bwrap runs it inside when `net=1`. |
+| `src/package.nix` | `stdenv.mkDerivation` recipe: compiles the generator, runs it, compiles the helper, installs `sandbox.sh` with `@sandboxSeccompDir@` and `@sandboxLandlockExec@` substituted, wraps PATH (bwrap/coreutils/zsh), shellchecks in `checkPhase`. |
 | `default.nix` | `callPackage ./src/package.nix { }` for classic `nix-build` (repo root). |
 | `flake.nix` | Exposes `packages.<system>.default` (repo root). |
 | `test/inside.sh` | In-sandbox enforcement checks; not installed by the package. |
@@ -69,6 +70,7 @@ than a silent process death.
 Kernel-attack-surface / rarely-needed syscalls, EPERM:
 
 `add_key keyctl request_key` · `bpf userfaultfd perf_event_open` ·
+`io_uring_setup io_uring_enter io_uring_register` ·
 `open_by_handle_at name_to_handle_at kcmp ptrace` ·
 `process_vm_readv process_vm_writev` ·
 `init_module finit_module delete_module` · `kexec_load kexec_file_load reboot` ·
@@ -78,6 +80,9 @@ Kernel-attack-surface / rarely-needed syscalls, EPERM:
 Plus argument-filtered ioctls: `ioctl(TIOCSTI)` and `ioctl(TIOCLINUX)` — the
 terminal command-injection vector (pushing characters into the controlling
 TTY that the parent shell runs after the sandbox exits).
+
+And `socket()` for the families `AF_ALG` (the kernel's crypto API) and
+`AF_VSOCK` (hypervisor and VMs).
 
 ### `default`-only additions
 
@@ -97,17 +102,15 @@ subuids). `nix build` inside the sandbox is unaffected because the build's
 namespace setup happens in the nix daemon, outside bwrap, reached over the
 bound `/nix` socket.
 
-### Multi-ABI coverage (the 32-bit hole)
+### No 32-bit programs
 
-A filter configured only for the native arch is bypassable: a process can
-issue a denied syscall via a compat entry point (`int 0x80` for the i386
-ABI, or the x32 ABI on x86_64) under a different arch token, which falls
-through to the default ALLOW. The generator therefore adds the build arch's
-co-resident 32-bit ABI(s) before adding rules — `SCMP_ARCH_X86` +
-`SCMP_ARCH_X32` on x86_64, `SCMP_ARCH_ARM` on aarch64; other arches build
-native-only. `seccomp_rule_add` (the lenient variant, vs `_add_exact`) then
-emits every rule for all configured ABIs, resolving per-arch syscall numbers
-and skipping arches where a syscall doesn't exist.
+The filter covers the build arch alone. A call through another ABI (`int 0x80`
+for i386, or x32, on x86_64; 32-bit ARM on aarch64) kills the process with
+SIGSYS, "Bad system call": the one exception to `EPERM`, as a program with
+every call denied fails in stranger ways. Up to 0.4.0 those ABIs were let in
+with a copy of each rule. That can't be complete, since `socketcall()` on i386
+hides its arguments from a filter, and it left the kernel's whole compat layer
+in reach. A project that needs 32-bit programs has only `seccomp=none`.
 
 ### Architecture / portability
 
@@ -122,7 +125,7 @@ via nix; an aarch64 host builds a correct aarch64 filter for free.
 Two caveats baked into the source: the TIOCSTI value diverges on
 mips/ppc/sparc/alpha (fine on x86/arm/aarch64/riscv), and the
 `CLONE_NEWUSER` arg-0 clone filter assumes flags-in-arg0 (true for
-x86_64/i386/x32/arm/aarch64, not s390) — so the default profile's userns
+x86_64/aarch64, not s390) — so the default profile's userns
 blocking is validated only on those arches.
 
 ### Host sysctl
@@ -133,6 +136,25 @@ TIOCSTI ioctl host-wide on kernel ≥ 6.2. Belt-and-suspenders with the
 seccomp rule: the sysctl protects the whole host, the seccomp rule protects
 the sandbox even on a host that lacks the sysctl. `test/inside.sh`
 distinguishes the two layers by errno (seccomp EPERM vs sysctl EIO).
+
+## Landlock design
+
+`net=1` shares the network namespace, and abstract unix sockets belong to it:
+no path, so nothing for a mask to cover. `landlock-exec` sets
+`LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` (ABI 6, Linux 6.12) and execs the
+command. Only that scope: no file system or TCP rules, which bwrap covers or
+which would go by port alone.
+
+- It runs inside bwrap, between it and the command, not around bwrap.
+  Landlock's file system rules would forbid bwrap's mounts, so this order also
+  leaves room for them.
+- Not with `net=0`: a private network namespace has none of the host's.
+- Kernel too old, or Landlock off: a warning, then the command runs, as with
+  resource caps. Any other failure is fatal, before the command starts.
+- Landlock and not AppArmor: no root, no system-wide profile, and it can differ
+  per sandbox.
+- The helper is reached by its store path, so a cfg that drops `/nix` can't
+  start with `net=1`.
 
 ## Resource caps
 
@@ -212,9 +234,6 @@ coverage needs a run on each target distro.
   password prompts, and window-resize — bad for a wrapper around an
   interactive TUI. The seccomp ioctl filter plus the sysctl cover TIOCSTI
   without that cost.
-- The default-ALLOW model means foreign-ABI calls to non-denied syscalls are
-  still allowed — identical to the native-ABI posture, so no new risk, but
-  it is not a `SystemCallArchitectures=native`-style whitelist.
 - A single universal multi-arch blob is intentionally avoided: it would
   carry dead branches for unreachable arches and hit per-arch correctness
   traps (TIOCSTI value, clone arg order). Native-per-arch builds are simpler
