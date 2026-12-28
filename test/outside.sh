@@ -52,6 +52,13 @@ if [[ "$SANDBOX_BIN" == "$REPO/result/bin/sandbox" ]]; then
   done
 fi
 
+# The checks inside run bash, which on NixOS the sandbox has only by its store
+# path: outside a devenv shell PATH finds it in the system profile alone, and
+# the sandbox has its own toolset there, without one.
+if [[ "$(readlink -f "$BASH")" == /nix/store/* ]]; then
+  PATH="$(dirname "$(readlink -f "$BASH")"):$PATH"
+fi
+
 root="$(mktemp -d "${TMPDIR:-/tmp}/sandbox-cfgs.XXXXXX")"
 trap 'rm -rf "$root"' EXIT
 
@@ -182,7 +189,7 @@ check "env-replace: host env cleared (canary absent)" env-replace \
 fixture links <<'EOF'
 rw+=( "$DIR" )
 link+=(
-  "$DIR:$HOME/project"
+  "$DIR:$HOME/dir"
   "/nix/store:$HOME/store"
 )
 EOF
@@ -228,17 +235,17 @@ fi
 
 ## missing parent dirs: a file bound under a directory that exists nowhere in
 ## the namespace (bwrap creates the mountpoint but not its parents; the
-## wrapper emits --dir for them). /bin is the real-world case on merged-/usr
-## hosts where only /usr exists inside.
+## wrapper emits --dir for them). Not /bin, which the stock
+## policy binds read-only.
 mkdir -p "$root/parent-src"
 echo parent-ok >"$root/parent-src/tool"
 fixture missing-parent <<EOF
 rw+=( "\$DIR" )
-ro+=( "$root/parent-src/tool:/bin/probe-tool" "$root/parent-src/tool:/opt/deep/nested/tool" )
+ro+=( "$root/parent-src/tool:/absent/probe-tool" "$root/parent-src/tool:/opt/deep/nested/tool" )
 EOF
 # shellcheck disable=SC2016 # expansion happens inside the sandbox
-check "missing-parent: file bind under absent /bin" missing-parent \
-  bash -c '[[ "$(cat /bin/probe-tool)" == parent-ok ]]'
+check "missing-parent: file bind under absent dir" missing-parent \
+  bash -c '[[ "$(cat /absent/probe-tool)" == parent-ok ]]'
 # shellcheck disable=SC2016 # expansion happens inside the sandbox
 check "missing-parent: file bind under absent nested dir" missing-parent \
   bash -c '[[ "$(cat /opt/deep/nested/tool)" == parent-ok ]]'
@@ -551,6 +558,109 @@ rw+=( "$DIR" )
 seccomp=no-such-filter
 EOF
 check_fails "bad-seccomp: launch refused" bad-seccomp true
+
+## enabled instances: --enable, --disable and --list, with a stand-in systemctl
+mkdir -p "$root/bin" "$root/units/My Project/sub" "$root/units/other" "$root/state"
+cat >"$root/bin/systemctl" <<EOF
+#!$BASH
+echo "\$*" >>"$root/systemctl.log"
+[[ "\$*" != *is-active* ]] || exec test -e "$root/systemctl.active"
+[[ ! -e "$root/systemctl.fail" ]]
+EOF
+chmod +x "$root/bin/systemctl"
+touch "$root/units/My Project/.sandbox.cfg" "$root/units/other/.sandbox.cfg"
+units() { # EXPECTED_STATUS ARGS...: output in $out, systemctl calls in $calls
+  local want="$1" status=0
+  shift
+  : >"$root/systemctl.log"
+  out="$(PATH="$root/bin:$PATH" XDG_CONFIG_HOME="$root/config" XDG_STATE_HOME="$root/state" "$SANDBOX_BIN" "$@" 2>&1)" || status=$?
+  calls="$(<"$root/systemctl.log")"
+  [[ "$status" == "$want" ]]
+}
+expect() { # LABEL CONDITION...
+  local label="$1"
+  shift
+  if "$@"; then pass "units: $label"; else fail "units: $label (out: $out; calls: $calls)"; fi
+}
+instances="$root/state/sandbox/instances"
+units 0 "$root/units/My Project/sub" --enable
+expect "name from the cfg's dir" grep -qx -- "--user restart sandbox@my-project.socket" <<<"$calls"
+wants="$root/config/systemd/user/sockets.target.wants"
+expect "started at login" test "$(readlink "$wants/sandbox@my-project.socket")" == ../sandbox@.socket
+expect "nothing extra by default" test ! -e "$root/config/systemd/user/sandbox@my-project.socket.d" -a ! -e "$instances/my-project/clients"
+expect "dir recorded" test "$(<"$instances/my-project/dir")" == "$root/units/My Project"
+expect "says the cfg isn't allowed" grep -q 'not allowed yet' <<<"$out"
+"$SANDBOX_BIN" "$root/units/My Project" --allow >/dev/null
+units 0 "$root/units/My Project" --enable
+expect "enabling again is fine once allowed" test "$out" == "enabled my-project for $root/units/My Project"
+expect "a name in use is refused" units 1 "$root/units/other" --enable my-project
+expect "own name" units 0 "$root/units/other" --enable second
+expect "a dir after --enable is the dir" units 0 --enable "$root/units/other"
+units 0 --list
+expect "list" test "$out" == "my-project	$root/units/My Project
+other	$root/units/other
+second	$root/units/other"
+units 0 "$root/units/other" --disable
+expect "disable by dir takes every name" test ! -e "$instances/other/dir" -a ! -e "$instances/second/dir"
+expect "disable leaves the state dir" test -d "$instances/other"
+rm -r "$root/units/My Project"
+units 0 --disable my-project
+expect "disable by name, dir gone" test "$calls" == "--user stop sandbox@my-project.socket sandbox@my-project.service
+--user daemon-reload" -a ! -L "$wants/sandbox@my-project.socket"
+expect "disable what isn't enabled" units 1 --disable my-project
+dropin="$root/config/systemd/user/sandbox@other.socket.d/listen.conf"
+for bad in 2201 10.0.0.5 999.1.1.1:22 10.0.0.256:22 10.0.0.5:0 10.0.0.5:65536 10.0.0.5:99999999999999999999 "/a b" "/a%h" $'/a\nExecStartPre=/b' relative; do
+  expect "bad address refused: ${bad@Q}" units 1 "$root/units/other" --enable --listen "$bad"
+done
+expect "too many addresses refused" units 1 "$root/units/other" --enable --listen /1 --listen /2 --listen /3 --listen /4 --listen /5 --listen /6 --listen /7
+expect "unknown client refused" units 1 "$root/units/other" --enable --client laptop
+expect "refusals record nothing" test ! -e "$instances/other/dir" -a ! -e "$dropin"
+expect "--listen needs --enable" units 1 --list --listen 10.0.0.5:2201
+mkdir -p "$root/state/sandbox/clients/laptop"
+touch "$root/state/sandbox/clients/laptop/id.pub"
+units 0 "$root/units/other" --enable --listen 10.0.0.5:2201 --listen '[fd00::1]:2201' --client laptop
+expect "addresses in the drop-in" test "$(grep -v '^#' "$dropin")" == "[Socket]
+ListenStream=10.0.0.5:2201
+ListenStream=[fd00::1]:2201"
+expect "default client stays in" test "$(<"$instances/other/clients")" == "default
+laptop"
+units 0 "$root/units/other" --enable
+expect "kept when not given again" test "$(grep -c ListenStream "$dropin")$(wc -l <"$instances/other/clients")" == 22
+touch "$root/systemctl.fail"
+units 1 "$root/units/other" --enable --listen 10.0.0.255:65535
+expect "a failed change is undone" test "$(grep -c '10.0.0.5:2201' "$dropin")$(grep -c 255 "$instances/other/listen")" == 10
+rm "$root/systemctl.fail"
+touch "$root/systemctl.active"
+units 0 "$root/units/other" --enable --client laptop
+expect "clients reloaded while running" grep -qx -- "--user reload sandbox@other.service" <<<"$calls"
+units 0 "$root/units/other" --enable --listen /run/x.sock
+expect "a running one isn't restarted" test "$(grep -c 'restart' <<<"$calls")" == 0
+expect "but says so" grep -q 'still listens where it did' <<<"$out"
+units 0 "$root/units/other" --enable --client default
+expect "says who is out" grep -q 'No new logins for: laptop' <<<"$out"
+rm "$root/systemctl.active"
+units 0 "$root/units/other" --disable
+expect "disable takes addresses and clients" test ! -e "$dropin" -a ! -e "$instances/other/clients" -a ! -e "$instances/other/listen"
+touch "$root/systemctl.fail"
+units 1 "$root/units/other" --enable
+expect "a failed enable records nothing" test ! -e "$instances/other/dir"
+# The inner shell expands $0
+# shellcheck disable=SC2016
+expect "refused inside a sandbox" env SANDBOX=1 "$BASH" -c '! "$0" --list 2>/dev/null' "$SANDBOX_BIN"
+
+## the instances' state, with the key that opens them, is masked wherever a cfg
+## exposes it
+export XDG_STATE_HOME="$root/state"
+mkdir -p "$root/state/sandbox/clients/default"
+echo secret >"$root/state/sandbox/clients/default/id"
+for kind in ro rw; do
+  fixture "state-$kind" <<EOF
+$kind+=( "$root/state" "$root/state:/elsewhere" )
+EOF
+  check "state-$kind: key hidden" "state-$kind" \
+    bash -c "! cat $root/state/sandbox/clients/default/id /elsewhere/sandbox/clients/default/id 2>/dev/null | grep -q secret"
+done
+unset XDG_STATE_HOME
 
 ## no cfg anywhere up the tree refuses to launch
 mkdir -p "$root/no-cfg"

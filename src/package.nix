@@ -91,7 +91,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "sandbox";
-  version = "0.3.2";
+  version = "0.4.0";
   src = sandboxSrc;
 
   nativeBuildInputs = [ makeWrapper ];
@@ -128,6 +128,8 @@ stdenv.mkDerivation {
         lib.makeBinPath [
           bubblewrap
           coreutils
+          gawk
+          gnused
           zsh
         ]
       }

@@ -31,6 +31,7 @@ sandbox subdir/              open $SHELL sandboxed in subdir
 sandbox -- cmd args          run cmd sandboxed in the current directory
 sandbox subdir/ -- cmd args  run cmd sandboxed in subdir
 sandbox --allow              allow the closest .sandbox.cfg as it is now
+sandbox subdir/ --enable     enable the user unit sandbox@subdir.socket for it
 ```
 
 `LOGLEVEL` (syslog-style: 3=err, 6=info, 7=debug; default 3) controls wrapper
@@ -73,6 +74,21 @@ reviewed and allowed again. `--allow` refuses to run inside a sandbox, and
 the list's directory is bound read-only wherever a cfg exposes it rw. The
 default and per-user layers are not checked, because no project tree holds
 them.
+
+`sandbox [dir] --enable [name]` makes a directory available as an instance of
+the user units `sandbox@.socket` and `sandbox@.service`: it writes the
+directory to `$XDG_STATE_HOME/sandbox/instances/<name>/dir`
+(`~/.local/state/…` when unset) and enables `sandbox@<name>.socket`.
+`--listen ip:port` or `--listen /path`, repeatable, adds addresses to the one
+the socket unit has itself, and `--client name` lets in clients besides
+`default`. A client is a public key, in `sandbox/clients/<name>/id.pub` in the
+same state directory. Both are kept until the next `--enable` that gives them,
+or `--disable`, and are per machine, which is why they aren't in the cfg: that
+says what the sandbox can reach, this says who can reach the sandbox.
+`--disable`, by directory or name, undoes it all and leaves the rest of that
+state directory alone; `--list` shows what is enabled. The units are not part
+of this package: what they serve, over which socket, is up to the host.
+Enabling doesn't allow the directory's cfg.
 
 Configs are sourced in layers, each appending to or overriding the last:
 
