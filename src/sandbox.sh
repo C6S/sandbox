@@ -46,14 +46,15 @@ Options:
                    allow list and no per-user default.cfg. The file is run as
                    bash on the host, so never name one a sandbox can write
   --allow          allow the closest .sandbox.cfg as it is now; a new or
-                   changed cfg is refused until allowed again
-  --enable [name]  enable the user unit sandbox@name.socket for the directory
-                   of the closest .sandbox.cfg; the name defaults to its own
+                   changed cfg is refused until allowed again. Also claims the
+                   directory's name: \`name=\` in the cfg, or its own
+  --enable         enable the user unit sandbox@path.socket for the directory
+                   of the closest .sandbox.cfg, its path as systemd-escape has it
   --listen addr    with --enable: also listen on addr, an ip:port or a path;
                    repeatable, and replaces what an earlier --enable set
   --client name    with --enable: also let in that client, besides "default";
                    repeatable, and replaces what an earlier --enable set
-  --disable [name] undo that, by directory or by name
+  --disable [name] undo that, by name or by directory
   --list           list what is enabled
   --version       print the sandbox version and exit
 
@@ -107,9 +108,10 @@ while [[ $# -ge 1 && "$1" != "--" ]]; do
       shift
       ;;
     --allow)          MODE=allow ;;
-    --enable|--disable)
-      MODE="${1#--}"
-      # A name, unless it can't be one: `--enable ~/dir` is a dir
+    --enable)         MODE=enable ;;
+    --disable)
+      MODE=disable
+      # A name, unless it can't be one: `--disable ~/dir` is a dir
       if [[ "${2:-}" =~ $NAME_RE ]]; then
         NAME="$2"
         shift
@@ -159,16 +161,21 @@ while [[ $# -ge 1 && "$1" != "--" ]]; do
   shift
 done
 
-# Enabled instances: a name, the instance of the sandbox@ user units, and the
-# directory it stands for, in a file as unit names can't hold every path. The
-# units themselves are the host's to provide; all they need from here is
-# $INSTANCES/<name>/dir, and beside it, one per line, `listen` and `clients`.
+# Enabled instances of the sandbox@ user units, by the directory's path as
+# systemd-escape writes it: %f in a unit is the directory again. The units
+# themselves are the host's to provide; what they get from here is in
+# $INSTANCES/<instance>, one per line: `listen` and `clients`.
 # `listen` becomes a drop-in of the socket unit here, on top of the address the
 # unit has itself. `clients` is for the units to enforce: names of directories
 # in $CLIENTS_DIR, each with the client's id.pub; "default" is the units' own.
 # The rest of an instance's directory is theirs.
+#
+# Names are for people and for what can't hold a path, such as an ssh host:
+# $NAMES/<name> has the directory that a name belongs to. One name a directory,
+# one directory a name; see claim_name.
 STATE="$(realpath -sm -- "${XDG_STATE_HOME:-$HOME/.local/state}/sandbox")"
 INSTANCES="$STATE/instances"
+NAMES="$STATE/names"
 CLIENTS_DIR="$STATE/clients"
 UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
@@ -177,7 +184,80 @@ UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 # link to a template along that other instances still use.
 WANTS="$UNITS/sockets.target.wants"
 
-# write_listen NAME LINES: with no lines, nothing beyond the unit's own address
+# escape_path PATH, unescape_path INSTANCE: systemd-escape --path, and back,
+# which hosts without systemd don't have
+escape_path() {
+  local LC_ALL=C path="${1#/}" out='' char i
+  if [[ -z "$path" ]]; then
+    printf -- -
+    return
+  fi
+  for (( i=0; i<${#path}; i++ )); do
+    char="${path:i:1}"
+    case "$char" in
+      /) out+=- ;;
+      [a-zA-Z0-9:_]) out+="$char" ;;
+      .) if (( i )); then out+=.; else out+='\x2e'; fi ;;
+      *) out+="$(printf '\\x%02x' "'$char")" ;;
+    esac
+  done
+  printf %s "$out"
+}
+unescape_path() {
+  local path="${1//-//}"
+  printf '%b' "/${path#/}"
+}
+
+# owner_of NAME: the directory it belongs to, unless that is no longer there
+owner_of() {
+  local dir
+  if [[ -f "$NAMES/$1" ]]; then
+    dir="$(<"$NAMES/$1")"
+    if [[ -f "$dir/.sandbox.cfg" ]]; then
+      printf %s "$dir"
+    fi
+  fi
+}
+
+# name_of DIR: the other way round, for messages
+name_of() {
+  local file
+  for file in "$NAMES"/*; do
+    if [[ -f "$file" && "$(<"$file")" == "$1" ]]; then
+      printf %s "${file##*/}"
+      return
+    fi
+  done
+}
+
+# claim_name: makes $name this directory's, and any other name it had free. If
+# another directory has it, that is in $taken and $name becomes empty.
+taken=
+claim_name() {
+  local file
+  taken="$(owner_of "$name")"
+  if [[ "$taken" == "$DIR" ]]; then
+    taken=
+    return
+  fi
+  if [[ -z "$taken" && "$MODE" != show-* ]]; then
+    mkdir -p "$NAMES"
+    for file in "$NAMES"/*; do
+      if [[ "$file" == "$NAMES/$name" ]] || [[ -f "$file" && "$(<"$file")" == "$DIR" ]]; then
+        rm -f -- "$file"
+      fi
+    done
+    # Not over one that another wrapper claimed just now
+    if ! (set -C; printf '%s\n' "$DIR" >"$NAMES/$name") 2>/dev/null; then
+      taken="$(owner_of "$name")"
+    fi
+  fi
+  if [[ -n "$taken" ]]; then
+    name=
+  fi
+}
+
+# write_listen INSTANCE LINES: with no lines, nothing beyond the unit's own address
 write_listen() {
   local dropin="$UNITS/sandbox@$1.socket.d"
   if [[ -n "$2" ]]; then
@@ -194,14 +274,14 @@ write_listen() {
 }
 
 disable() {
-  if [[ ! -f "$INSTANCES/$1/dir" ]]; then
-    log "Not enabled: $1" 3
+  if [[ ! -L "$WANTS/sandbox@$1.socket" ]]; then
+    log "Not enabled: $(unescape_path "$1")" 3
     exit 1
   fi
   systemctl --user stop "sandbox@$1.socket" "sandbox@$1.service" || true
-  rm -f -- "$INSTANCES/$1"/{dir,clients} "$WANTS/sandbox@$1.socket"
+  rm -f -- "$INSTANCES/$1/clients" "$WANTS/sandbox@$1.socket"
   write_listen "$1" ""
-  echo "disabled $1; its state is still in $INSTANCES/$1"
+  echo "disabled $(unescape_path "$1"); its state is still in $INSTANCES/$1"
 }
 
 if [[ "$MODE" != enable ]] && (( ${#LISTEN[@]} + ${#CLIENTS[@]} )); then
@@ -226,12 +306,15 @@ case "$MODE" in
     fi
     ;;&
   list)
-    for file in "$INSTANCES"/*/dir; do
-      [[ -f "$file" ]] || continue
-      name="${file%/dir}"
-      printf '%s\t%s\n' "${name##*/}" "$(<"$file")"
+    for file in "$WANTS"/sandbox@*.socket; do
+      [[ -L "$file" ]] || continue
+      instance="${file##*/sandbox@}"
+      instance="${instance%.socket}"
+      dir="$(unescape_path "$instance")"
+      printf '%s\t%s\n' "$(name_of "$dir")" "$dir"
       for key in listen clients; do
-        [[ ! -s "$name/$key" ]] || sed "s/^/\t$key /" "$name/$key"
+        file="$INSTANCES/$instance/$key"
+        [[ ! -s "$file" ]] || sed "s/^/\t$key /" "$file"
       done
     done
     exit 0
@@ -239,7 +322,11 @@ case "$MODE" in
   disable)
     # By name it works for a directory that is gone, too
     if [[ -n "$NAME" ]]; then
-      disable "$NAME"
+      if [[ ! -f "$NAMES/$NAME" ]]; then
+        log "No directory has the name $NAME" 3
+        exit 1
+      fi
+      disable "$(escape_path "$(<"$NAMES/$NAME")")"
       exit 0
     fi
     ;;
@@ -301,107 +388,14 @@ if [[ "$MODE" == allow ]]; then
   fi
   printf '%s  %s\n' "$cfg_hash" "$CFG" >>"$tmp"
   mv -- "$tmp" "$ALLOWED"
-  echo "allowed $CFG"
-  exit 0
 fi
 
 if [[ "$MODE" == disable ]]; then
-  found=
-  for file in "$INSTANCES"/*/dir; do
-    if [[ -f "$file" && "$(<"$file")" == "$DIR" ]]; then
-      found=1
-      name="${file%/dir}"
-      disable "${name##*/}"
-    fi
-  done
-  if [[ -z "$found" ]]; then
-    log "Not enabled: $DIR" 3
-    exit 1
-  fi
+  disable "$(escape_path "$DIR")"
   exit 0
 fi
 
-if [[ "$MODE" == enable ]]; then
-  if [[ -z "$NAME" ]]; then
-    NAME="$(printf '%s' "${DIR##*/}" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' -)"
-    NAME="${NAME#-}"
-    NAME="${NAME%-}"
-    if [[ ! "$NAME" =~ $NAME_RE ]]; then
-      log "No name can be made from $DIR; give one: --enable name" 3
-      exit 1
-    fi
-  fi
-  file="$INSTANCES/$NAME/dir"
-  if [[ -f "$file" && "$(<"$file")" != "$DIR" ]]; then
-    log "$NAME is already enabled for $(<"$file"); give another name: --enable name" 3
-    exit 1
-  fi
-  for client in "${CLIENTS[@]}"; do
-    if [[ "$client" != default && ! -f "$CLIENTS_DIR/$client/id.pub" ]]; then
-      log "No client $client: put its public key in $CLIENTS_DIR/$client/id.pub" 3
-      exit 1
-    fi
-  done
-
-  new=
-  [[ -f "$file" ]] || new=1
-  unit="sandbox@$NAME"
-  umask 077
-  mkdir -p "$INSTANCES/$NAME" "$WANTS"
-  printf '%s\n' "$DIR" >"$file"
-
-  gone=
-  if (( ${#CLIENTS[@]} )); then
-    clients="$(printf '%s\n' default "${CLIENTS[@]}" | awk '!seen[$0]++')"
-    if [[ -f "$INSTANCES/$NAME/clients" ]]; then
-      gone="$(grep -vxF -- "$clients" "$INSTANCES/$NAME/clients" | paste -sd ' ')" || true
-    fi
-    printf '%s\n' "$clients" >"$INSTANCES/$NAME/clients"
-  fi
-
-  old=
-  [[ ! -f "$INSTANCES/$NAME/listen" ]] || old="$(<"$INSTANCES/$NAME/listen")"
-  listen="$old"
-  if (( ${#LISTEN[@]} )); then
-    listen="$(printf '%s\n' "${LISTEN[@]}" | awk '!seen[$0]++')"
-  fi
-  write_listen "$NAME" "$listen"
-  ln -sfn ../sandbox@.socket "$WANTS/$unit.socket"
-
-  restart="systemctl --user stop $unit.service && systemctl --user restart $unit.socket"
-  if systemctl --user --quiet is-active "$unit.service"; then
-    if (( ${#CLIENTS[@]} )); then
-      systemctl --user reload "$unit.service"
-    fi
-    if [[ -n "$gone" ]]; then
-      echo "No new logins for: $gone. Sessions already open stay until a restart, which ends all of them:"
-      echo "  $restart"
-    fi
-    # systemd can't reopen a socket whose service is running
-    if [[ "$listen" != "$old" ]]; then
-      echo "It is running, so it still listens where it did. A restart changes that, and ends its sessions:"
-      echo "  $restart"
-    fi
-  elif ! systemctl --user restart "$unit.socket"; then
-    # Back to what worked, or to nothing
-    if [[ -n "$new" ]]; then
-      disable "$NAME" >/dev/null 2>&1 || true
-    elif [[ "$listen" != "$old" ]]; then
-      write_listen "$NAME" "$old"
-      systemctl --user restart "$unit.socket" || true
-    fi
-    log "$unit.socket doesn't start; see: systemctl --user status $unit.socket" 3
-    exit 1
-  fi
-  echo "enabled $NAME for $DIR"
-  # Not allowed along with it: that is for whoever has read the cfg
-  if ! grep -qFx -- "$cfg_hash  $CFG" "$ALLOWED" 2>/dev/null; then
-    log "$CFG is not allowed yet. Review it, then run: $(basename "$0") $(printf '%q' "$DIR") --allow" 3
-  fi
-  exit 0
-fi
-
-if [[ -z "$CFG_GIVEN" ]] && ! grep -qFx -- "$cfg_hash  $CFG" "$ALLOWED" 2>/dev/null; then
+if [[ -z "$CFG_GIVEN" && "$MODE" != allow ]] && ! grep -qFx -- "$cfg_hash  $CFG" "$ALLOWED" 2>/dev/null; then
   log "Not allowed: $CFG is new or changed since it was last allowed." 3
   log "Review it, then run: $(basename "$0") $(printf '%q' "$DIR") --allow" 3
   exit 1
@@ -432,6 +426,7 @@ net=1
 seccomp=default
 slice=
 limit=()
+name=
 
 CFG_DEFAULT="${SANDBOX_CFG_DEFAULT:-/etc/sandbox.cfg}"
 if [[ ! -f "$CFG_DEFAULT" ]]; then
@@ -451,6 +446,104 @@ fi
 log "SOURCE: $CFG" 6
 # shellcheck disable=SC1090
 source <(printf '%s' "$cfg_text")
+
+# The directory's name, empty if it can't have the one it wants. A sandbox of a
+# caller's own (--cfg) has none.
+if [[ -n "$CFG_GIVEN" || -n "${SANDBOX:-}" ]]; then
+  name=
+else
+  if [[ -z "$name" ]]; then
+    name="$(printf '%s' "${DIR##*/}" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' -)"
+    name="${name#-}"
+    name="${name%-}"
+  fi
+  if [[ ! "$name" =~ $NAME_RE ]]; then
+    log "A name has a-z, 0-9 and - in it, not ${name@Q}: set name= in $CFG" 3
+    exit 1
+  fi
+  wanted="$name"
+  claim_name
+fi
+
+if [[ "$MODE" == allow ]]; then
+  if [[ -n "$name" ]]; then
+    echo "allowed $CFG as $name"
+  else
+    echo "allowed $CFG"
+    echo "The name $wanted belongs to $taken. Without one of its own, name= in the cfg, this directory can't be enabled"
+  fi
+  exit 0
+fi
+
+if [[ "$MODE" == enable ]]; then
+  if [[ -z "$name" ]]; then
+    log "Its name belongs to $taken. Give this one another, with name= in $CFG, and --allow it" 3
+    exit 1
+  fi
+  instance="$(escape_path "$DIR")"
+  if (( ${#instance} > 230 )); then
+    log "The path is too long for a unit's name" 3
+    exit 1
+  fi
+  for client in "${CLIENTS[@]}"; do
+    if [[ "$client" != default && ! -f "$CLIENTS_DIR/$client/id.pub" ]]; then
+      log "No client $client: put its public key in $CLIENTS_DIR/$client/id.pub" 3
+      exit 1
+    fi
+  done
+
+  new=
+  [[ -L "$WANTS/sandbox@$instance.socket" ]] || new=1
+  unit="sandbox@$instance"
+  umask 077
+  mkdir -p "$INSTANCES/$instance" "$WANTS"
+
+  gone=
+  if (( ${#CLIENTS[@]} )); then
+    clients="$(printf '%s\n' default "${CLIENTS[@]}" | awk '!seen[$0]++')"
+    if [[ -f "$INSTANCES/$instance/clients" ]]; then
+      gone="$(grep -vxF -- "$clients" "$INSTANCES/$instance/clients" | paste -sd ' ')" || true
+    fi
+    printf '%s\n' "$clients" >"$INSTANCES/$instance/clients"
+  fi
+
+  old=
+  [[ ! -f "$INSTANCES/$instance/listen" ]] || old="$(<"$INSTANCES/$instance/listen")"
+  listen="$old"
+  if (( ${#LISTEN[@]} )); then
+    listen="$(printf '%s\n' "${LISTEN[@]}" | awk '!seen[$0]++')"
+  fi
+  write_listen "$instance" "$listen"
+  ln -sfn ../sandbox@.socket "$WANTS/$unit.socket"
+
+  restart="systemctl --user stop '$unit.service' && systemctl --user restart '$unit.socket'"
+  if systemctl --user --quiet is-active "$unit.service"; then
+    if (( ${#CLIENTS[@]} )); then
+      systemctl --user reload "$unit.service"
+    fi
+    if [[ -n "$gone" ]]; then
+      echo "No new logins for: $gone. Sessions already open stay until a restart, which ends all of them:"
+      echo "  $restart"
+    fi
+    # systemd can't reopen a socket whose service is running
+    if [[ "$listen" != "$old" ]]; then
+      echo "It is running, so it still listens where it did. A restart changes that, and ends its sessions:"
+      echo "  $restart"
+    fi
+  elif ! systemctl --user restart "$unit.socket"; then
+    # Back to what worked, or to nothing
+    if [[ -n "$new" ]]; then
+      disable "$instance" >/dev/null 2>&1 || true
+    elif [[ "$listen" != "$old" ]]; then
+      write_listen "$instance" "$old"
+      systemctl --user restart "$unit.socket" || true
+    fi
+    log "$unit.socket doesn't start; see: systemctl --user status $unit.socket" 3
+    exit 1
+  fi
+  echo "enabled $name, $DIR"
+  exit 0
+fi
 
 # Cfg paths may contain "." or ".." segments (e.g. "$DIR/../shared"), which
 # both bwrap's mountpoint creation and the mask prefix matching below

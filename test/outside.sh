@@ -78,6 +78,8 @@ export XDG_CONFIG_HOME="$root/xdg"
 # The allow list too: fixtures are allowed into a test-owned list, never the
 # user's.
 export XDG_DATA_HOME="$root/xdg-data"
+# And the names --allow and launches claim
+export XDG_STATE_HOME="$root/state"
 
 # fixture <name> reads the cfg body from stdin and creates $root/<name>
 # containing it plus a copy of inside.sh. Heredocs are unquoted on purpose
@@ -630,7 +632,7 @@ units() { # EXPECTED_STATUS ARGS...: output in $out, systemctl calls in $calls
   local want="$1" status=0
   shift
   : >"$root/systemctl.log"
-  out="$(PATH="$root/bin:$PATH" XDG_CONFIG_HOME="$root/config" XDG_STATE_HOME="$root/state" "$SANDBOX_BIN" "$@" 2>&1)" || status=$?
+  out="$(PATH="$root/bin:$PATH" XDG_CONFIG_HOME="$root/config" "$SANDBOX_BIN" "$@" 2>&1)" || status=$?
   calls="$(<"$root/systemctl.log")"
   [[ "$status" == "$want" ]]
 }
@@ -640,38 +642,44 @@ expect() { # LABEL CONDITION...
   if "$@"; then pass "units: $label"; else fail "units: $label (out: $out; calls: $calls)"; fi
 }
 instances="$root/state/sandbox/instances"
-units 0 "$root/units/My Project/sub" --enable
-expect "name from the cfg's dir" grep -qx -- "--user restart sandbox@my-project.socket" <<<"$calls"
-wants="$root/config/systemd/user/sockets.target.wants"
-expect "started at login" test "$(readlink "$wants/sandbox@my-project.socket")" == ../sandbox@.socket
-expect "nothing extra by default" test ! -e "$root/config/systemd/user/sandbox@my-project.socket.d" -a ! -e "$instances/my-project/clients"
-expect "dir recorded" test "$(<"$instances/my-project/dir")" == "$root/units/My Project"
-expect "says the cfg isn't allowed" grep -q 'not allowed yet' <<<"$out"
+# Paths as systemd-escape has them; $root has none but plain characters
+base="${root#/}"
+base="${base//-/\\x2d}/units"
+base="${base//\//-}"
+mine="$base-My\\x20Project" other="$base-other"
+expect "not before the cfg is allowed" units 1 "$root/units/other" --enable
 "$SANDBOX_BIN" "$root/units/My Project" --allow >/dev/null
-units 0 "$root/units/My Project" --enable
-expect "enabling again is fine once allowed" test "$out" == "enabled my-project for $root/units/My Project"
-expect "a name in use is refused" units 1 "$root/units/other" --enable my-project
-expect "own name" units 0 "$root/units/other" --enable second
+"$SANDBOX_BIN" "$root/units/other" --allow >/dev/null
+units 0 "$root/units/My Project/sub" --enable
+expect "instance from the cfg's dir" grep -qxF -- "--user restart sandbox@$mine.socket" <<<"$calls"
+if command -v systemd-escape >/dev/null; then
+  expect "as systemd-escape has it" test "$mine" == "$(systemd-escape --path "$root/units/My Project")"
+fi
+expect "says the name" test "$out" == "enabled my-project, $root/units/My Project"
+wants="$root/config/systemd/user/sockets.target.wants"
+expect "started at login" test "$(readlink "$wants/sandbox@$mine.socket")" == ../sandbox@.socket
+expect "nothing extra by default" test ! -e "$root/config/systemd/user/sandbox@$mine.socket.d" -a ! -e "$instances/$mine/clients"
+expect "enabling again is fine" units 0 "$root/units/My Project" --enable
 expect "a dir after --enable is the dir" units 0 --enable "$root/units/other"
 units 0 --list
 expect "list" test "$out" == "my-project	$root/units/My Project
-other	$root/units/other
-second	$root/units/other"
+other	$root/units/other"
 units 0 "$root/units/other" --disable
-expect "disable by dir takes every name" test ! -e "$instances/other/dir" -a ! -e "$instances/second/dir"
-expect "disable leaves the state dir" test -d "$instances/other"
+expect "disable by dir" test ! -L "$wants/sandbox@$other.socket"
+expect "disable leaves the state dir" test -d "$instances/$other"
 rm -r "$root/units/My Project"
 units 0 --disable my-project
-expect "disable by name, dir gone" test "$calls" == "--user stop sandbox@my-project.socket sandbox@my-project.service
---user daemon-reload" -a ! -L "$wants/sandbox@my-project.socket"
+expect "disable by name, dir gone" test "$calls" == "--user stop sandbox@$mine.socket sandbox@$mine.service
+--user daemon-reload" -a ! -L "$wants/sandbox@$mine.socket"
 expect "disable what isn't enabled" units 1 --disable my-project
-dropin="$root/config/systemd/user/sandbox@other.socket.d/listen.conf"
+expect "disable a name nobody has" units 1 --disable nobody
+dropin="$root/config/systemd/user/sandbox@$other.socket.d/listen.conf"
 for bad in 2201 10.0.0.5 999.1.1.1:22 10.0.0.256:22 10.0.0.5:0 10.0.0.5:65536 10.0.0.5:99999999999999999999 "/a b" "/a%h" $'/a\nExecStartPre=/b' relative; do
   expect "bad address refused: ${bad@Q}" units 1 "$root/units/other" --enable --listen "$bad"
 done
 expect "too many addresses refused" units 1 "$root/units/other" --enable --listen /1 --listen /2 --listen /3 --listen /4 --listen /5 --listen /6 --listen /7
 expect "unknown client refused" units 1 "$root/units/other" --enable --client laptop
-expect "refusals record nothing" test ! -e "$instances/other/dir" -a ! -e "$dropin"
+expect "refusals record nothing" test ! -L "$wants/sandbox@$other.socket" -a ! -e "$dropin"
 expect "--listen needs --enable" units 1 --list --listen 10.0.0.5:2201
 mkdir -p "$root/state/sandbox/clients/laptop"
 touch "$root/state/sandbox/clients/laptop/id.pub"
@@ -679,17 +687,17 @@ units 0 "$root/units/other" --enable --listen 10.0.0.5:2201 --listen '[fd00::1]:
 expect "addresses in the drop-in" test "$(grep -v '^#' "$dropin")" == "[Socket]
 ListenStream=10.0.0.5:2201
 ListenStream=[fd00::1]:2201"
-expect "default client stays in" test "$(<"$instances/other/clients")" == "default
+expect "default client stays in" test "$(<"$instances/$other/clients")" == "default
 laptop"
 units 0 "$root/units/other" --enable
-expect "kept when not given again" test "$(grep -c ListenStream "$dropin")$(wc -l <"$instances/other/clients")" == 22
+expect "kept when not given again" test "$(grep -c ListenStream "$dropin")$(wc -l <"$instances/$other/clients")" == 22
 touch "$root/systemctl.fail"
 units 1 "$root/units/other" --enable --listen 10.0.0.255:65535
-expect "a failed change is undone" test "$(grep -c '10.0.0.5:2201' "$dropin")$(grep -c 255 "$instances/other/listen")" == 10
+expect "a failed change is undone" test "$(grep -c '10.0.0.5:2201' "$dropin")$(grep -c 255 "$instances/$other/listen")" == 10
 rm "$root/systemctl.fail"
 touch "$root/systemctl.active"
 units 0 "$root/units/other" --enable --client laptop
-expect "clients reloaded while running" grep -qx -- "--user reload sandbox@other.service" <<<"$calls"
+expect "clients reloaded while running" grep -qxF -- "--user reload sandbox@$other.service" <<<"$calls"
 units 0 "$root/units/other" --enable --listen /run/x.sock
 expect "a running one isn't restarted" test "$(grep -c 'restart' <<<"$calls")" == 0
 expect "but says so" grep -q 'still listens where it did' <<<"$out"
@@ -697,17 +705,47 @@ units 0 "$root/units/other" --enable --client default
 expect "says who is out" grep -q 'No new logins for: laptop' <<<"$out"
 rm "$root/systemctl.active"
 units 0 "$root/units/other" --disable
-expect "disable takes addresses and clients" test ! -e "$dropin" -a ! -e "$instances/other/clients" -a ! -e "$instances/other/listen"
+expect "disable takes addresses and clients" test ! -e "$dropin" -a ! -e "$instances/$other/clients" -a ! -e "$instances/$other/listen"
 touch "$root/systemctl.fail"
 units 1 "$root/units/other" --enable
-expect "a failed enable records nothing" test ! -e "$instances/other/dir"
+expect "a failed enable records nothing" test ! -L "$wants/sandbox@$other.socket"
+rm "$root/systemctl.fail"
 # The inner shell expands $0
 # shellcheck disable=SC2016
 expect "refused inside a sandbox" env SANDBOX=1 "$BASH" -c '! "$0" --list 2>/dev/null' "$SANDBOX_BIN"
 
+## names: one a directory, claimed by --allow and by launches
+names="$root/state/sandbox/names"
+named() { # DIR CFG_TEXT: writes the cfg and allows it, output in $out
+  mkdir -p "$root/names/$1"
+  # shellcheck disable=SC2016 # the cfg expands them itself
+  printf '%s\n' "$2" 'rw+=( "$DIR" )' "late+=( 'echo \$name >name' )" >"$root/names/$1/.sandbox.cfg"
+  out="$("$SANDBOX_BIN" "$root/names/$1" --allow 2>&1)"
+}
+calls=
+named one 'name=mine'
+expect "name: from the cfg" test "$out" == "allowed $root/names/one/.sandbox.cfg as mine" -a "$(<"$names/mine")" == "$root/names/one"
+named Two ''
+expect "name: else the dir's" grep -q 'as two$' <<<"$out"
+named copy 'name=mine'
+expect "name: taken, and by whom" grep -q "The name mine belongs to $root/names/one\\." <<<"$out"
+expect "name: taken, not enabled" units 1 "$root/names/copy" --enable
+expect "name: taken, still launches" "$SANDBOX_BIN" "$root/names/copy" -- true
+expect "name: cfg layers see they have none" test -z "$(cat "$root/names/copy/name")"
+expect "name: or which" test "$("$SANDBOX_BIN" "$root/names/one" -- true && cat "$root/names/one/name")" == mine
+expect "name: the owner keeps it" test "$(<"$names/mine")" == "$root/names/one"
+named one 'name=other-one'
+expect "name: a new one frees the old" test ! -e "$names/mine" -a -e "$names/other-one"
+expect "name: a launch claims it" "$SANDBOX_BIN" "$root/names/copy" -- true
+expect "name: and has it" test "$(<"$names/mine")" == "$root/names/copy"
+rm -r "$root/names/copy"
+named one 'name=mine'
+expect "name: free when its dir is gone" test "$(<"$names/mine")" == "$root/names/one"
+# The bad one stays allowed, but can't be used
+expect "name: a bad one is refused" grep -q "not 'Not/ok'" <<<"$(named bad 'name=Not/ok'; echo "$out")"
+
 ## the instances' state, with the key that opens them, is masked wherever a cfg
 ## exposes it
-export XDG_STATE_HOME="$root/state"
 mkdir -p "$root/state/sandbox/clients/default"
 echo secret >"$root/state/sandbox/clients/default/id"
 for kind in ro rw; do
@@ -717,7 +755,6 @@ EOF
   check "state-$kind: key hidden" "state-$kind" \
     bash -c "! cat $root/state/sandbox/clients/default/id /elsewhere/sandbox/clients/default/id 2>/dev/null | grep -q secret"
 done
-unset XDG_STATE_HOME
 
 ## --cfg: the file named is the whole policy above the default one
 mkdir -p "$root/cfg-given/sub" "$XDG_CONFIG_HOME/sandbox"
