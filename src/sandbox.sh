@@ -42,6 +42,9 @@ Options:
   --show-config-#  same, but #-prefixed, e.g. to document the inherited
                    policy: $(basename "$0") --show-config-# >> .sandbox.cfg
   --show-command   print the bwrap command that would run, without running it
+  --cfg file       use this cfg instead, for dir itself: no .sandbox.cfg, no
+                   allow list and no per-user default.cfg. The file is run as
+                   bash on the host, so never name one a sandbox can write
   --allow          allow the closest .sandbox.cfg as it is now; a new or
                    changed cfg is refused until allowed again
   --enable [name]  enable the user unit sandbox@name.socket for the directory
@@ -83,6 +86,8 @@ NAME_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'
 LISTEN_RE='^([0-9]+(\.[0-9]+){3}:[0-9]+|\[[0-9a-fA-F:.]+\]:[0-9]+|/[^[:space:]%"'"'"'\\]+)$'
 LISTEN=()
 CLIENTS=()
+# Set by --cfg alone, never by the environment
+CFG=
 while [[ $# -ge 1 && "$1" != "--" ]]; do
   case "$1" in
     --help)
@@ -92,6 +97,15 @@ while [[ $# -ge 1 && "$1" != "--" ]]; do
     --show-config)    MODE=show-config ;;
     --show-config-\#) MODE=show-config-commented ;;
     --show-command)   MODE=show-command ;;
+    --cfg)
+      # Absolute, as a dir argument before it changes the working directory
+      if [[ "${2:-}" != /* || ! -f "${2:-}" ]]; then
+        log "--cfg takes the absolute path of a file, not: ${2:-}" 3
+        exit 1
+      fi
+      CFG="$(readlink -f "$2")"
+      shift
+      ;;
     --allow)          MODE=allow ;;
     --enable|--disable)
       MODE="${1#--}"
@@ -194,6 +208,10 @@ if [[ "$MODE" != enable ]] && (( ${#LISTEN[@]} + ${#CLIENTS[@]} )); then
   log "--listen and --client go with --enable" 3
   exit 1
 fi
+if [[ -n "$CFG" && "$MODE" != run && "$MODE" != show-* ]]; then
+  log "--cfg doesn't go with --$MODE" 3
+  exit 1
+fi
 if (( ${#LISTEN[@]} > 6 )); then
   # They are passed on as fds from 3, and 10 is the seccomp filter's
   log "At most 6 addresses" 3
@@ -227,8 +245,13 @@ case "$MODE" in
     ;;
 esac
 
+# --cfg is for host programs that run something in a sandbox of their own, with
+# a policy the project has no say in. Whoever starts the wrapper outside chooses
+# the file, as with SANDBOX_CFG_DEFAULT, so it needs no --allow.
+CFG_GIVEN="$CFG"
+
 # find config: walk up from PWD to the closest .sandbox.cfg
-while :; do
+while [[ -z "$CFG_GIVEN" ]]; do
   if [[ -f "$DIR/.sandbox.cfg" ]]; then
     CFG="$DIR/.sandbox.cfg"
     break
@@ -378,7 +401,7 @@ if [[ "$MODE" == enable ]]; then
   exit 0
 fi
 
-if ! grep -qFx -- "$cfg_hash  $CFG" "$ALLOWED" 2>/dev/null; then
+if [[ -z "$CFG_GIVEN" ]] && ! grep -qFx -- "$cfg_hash  $CFG" "$ALLOWED" 2>/dev/null; then
   log "Not allowed: $CFG is new or changed since it was last allowed." 3
   log "Review it, then run: $(basename "$0") $(printf '%q' "$DIR") --allow" 3
   exit 1
@@ -388,7 +411,9 @@ fi
 # previous: the default policy (/etc/sandbox.cfg when present, otherwise the
 # stock default.cfg shipped with the package; SANDBOX_CFG_DEFAULT overrides
 # the path outright), then the optional per-user default.cfg under XDG,
-# then the project cfg. Declared empty here only so set -u (and shellcheck)
+# then the project cfg. With --cfg that file takes the last place, and the
+# per-user layer, which is made for the user's own sandboxes, is left out.
+# Declared empty here only so set -u (and shellcheck)
 # survive a default cfg that drops entries — the policy itself lives in the
 # cfgs.
 args=()
@@ -417,7 +442,7 @@ log "SOURCE: $CFG_DEFAULT" 6
 source "$CFG_DEFAULT"
 
 CFG_USER="${XDG_CONFIG_HOME:-$HOME/.config}/sandbox/default.cfg"
-if [[ -f "$CFG_USER" ]]; then
+if [[ -z "$CFG_GIVEN" && -f "$CFG_USER" ]]; then
   log "SOURCE: $CFG_USER" 6
   # shellcheck disable=SC1090
   source "$CFG_USER"

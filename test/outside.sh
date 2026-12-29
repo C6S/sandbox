@@ -701,6 +701,49 @@ EOF
 done
 unset XDG_STATE_HOME
 
+## --cfg: the file named is the whole policy above the default one
+mkdir -p "$root/cfg-given/sub" "$XDG_CONFIG_HOME/sandbox"
+echo visible >"$root/cfg-given/sub/file"
+# Neither may be sourced: not the project's, unallowed, nor the per-user one
+echo "touch $root/cfg-project-ran" >"$root/cfg-given/.sandbox.cfg"
+echo "touch $root/cfg-user-ran" >"$XDG_CONFIG_HOME/sandbox/default.cfg"
+# shellcheck disable=SC2016 # the cfg expands $DIR itself
+echo 'ro+=( "$DIR" )' >"$root/given.cfg"
+if out="$("$SANDBOX_BIN" "$root/cfg-given/sub" --cfg "$root/given.cfg" -- \
+  bash -c "cat file && ! touch new 2>/dev/null && ! test -e ../.sandbox.cfg && echo \$SANDBOX" 2>&1)" \
+  && [[ "$out" == "visible
+$root/given.cfg" ]]; then
+  pass "cfg: launches with the given policy, for the dir itself"
+else
+  fail "cfg: launch with a given policy"
+  printf '%s\n' "$out" | sed 's/^/      /'
+fi
+if [[ -e "$root/cfg-project-ran" || -e "$root/cfg-user-ran" ]]; then
+  fail "cfg: another layer was sourced"
+else
+  pass "cfg: neither the project's nor the per-user cfg is sourced"
+fi
+if CFG="$root/given.cfg" "$SANDBOX_BIN" "$root/cfg-given/sub" -- true 2>/dev/null; then
+  fail "cfg: taken from the environment"
+else
+  pass "cfg: not taken from the environment"
+fi
+for bad in given.cfg "$root/missing.cfg" "$root/cfg-given" ""; do
+  if (cd "$root" && "$SANDBOX_BIN" "$root/cfg-given" --cfg "$bad" -- true 2>/dev/null); then
+    fail "cfg: accepted ${bad@Q}"
+  else
+    pass "cfg: refused ${bad@Q}"
+  fi
+done
+for mode in --allow --enable --disable --list; do
+  if "$SANDBOX_BIN" "$root/cfg-given" --cfg "$root/given.cfg" "$mode" >/dev/null 2>&1; then
+    fail "cfg: accepted with $mode"
+  else
+    pass "cfg: refused with $mode"
+  fi
+done
+rm "$XDG_CONFIG_HOME/sandbox/default.cfg"
+
 ## no cfg anywhere up the tree refuses to launch
 mkdir -p "$root/no-cfg"
 found=

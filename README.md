@@ -90,6 +90,13 @@ state directory alone; `--list` shows what is enabled. The units are not part
 of this package: what they serve, over which socket, is up to the host.
 Enabling doesn't allow the directory's cfg.
 
+`sandbox [dir] --cfg /path/to/file` is for host programs that run something in
+a sandbox of their own, with a policy the project has no say in. The file takes
+the place of the project cfg, `$DIR` is the directory given, and no
+`.sandbox.cfg`, allow list or per-user `default.cfg` is looked at; the default
+policy stays underneath. It is sourced as bash on the host all the same, so it
+must be one no sandbox can write, such as a file in the Nix store.
+
 Configs are sourced in layers, each appending to or overriding the last:
 
 1. the default policy — `/etc/sandbox.cfg` when present, otherwise the stock
