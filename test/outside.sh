@@ -591,6 +591,24 @@ else
   fail "allow-dir-rw: host list changed"
 fi
 
+## limit: systemd-run passes the command on as it is
+if [[ -d "${XDG_RUNTIME_DIR:-}/systemd" ]] && systemd-run --user --scope --quiet --collect true 2>/dev/null; then
+  fixture limit <<'EOF'
+rw+=( "$DIR" )
+limit=( TasksMax 4096 )
+EOF
+  # shellcheck disable=SC2016 # must arrive unexpanded
+  if out="$(in_sandbox limit printf '%s|' '$HOME plays' '$HOME' 'a ${HOME}' '$$' 2>&1)" \
+    && [[ "$out" == '$HOME plays|$HOME|a ${HOME}|$$|' ]]; then
+    pass "limit: \$ in the command arrives unchanged"
+  else
+    fail "limit: \$ in the command was changed"
+    printf '%s\n' "$out" | sed 's/^/      /'
+  fi
+else
+  echo "skip: limit check (no systemd user session)"
+fi
+
 ## unknown seccomp filter name refuses to launch
 fixture bad-seccomp <<'EOF'
 rw+=( "$DIR" )

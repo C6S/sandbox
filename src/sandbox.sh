@@ -878,6 +878,11 @@ if [[ -n "$slice" || ${#limit[@]} -gt 0 ]]; then
       systemd-run --user --scope --quiet --collect
       --description="sandbox $DIR"
     )
+    # It would replace $VAR and ${VAR} in the command, as in a unit file. Before
+    # systemd 254 there was no such option, and a scope's command was left alone.
+    if [[ "$(systemd-run --help 2>/dev/null)" == *--expand-environment* ]]; then
+      launcher+=( --expand-environment=no )
+    fi
     if [[ -n "$slice" ]]; then
       log "SLICE: $slice" 6
       launcher+=( --slice="$slice" )

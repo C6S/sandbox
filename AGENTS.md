@@ -170,6 +170,8 @@ Costs and caveats, all of them quiet failures:
 - `exec -a "$1"` (argv[0] rewriting, so the sandbox shows up under the
   command's name rather than as `bwrap`) does not survive the scope path:
   systemd-run builds its child's argv itself. Uncapped launches keep it.
+- `--expand-environment=no` where systemd-run has it (254 on): newer ones
+  otherwise replace `$VAR` and `${VAR}` in a scope's command as well.
 - The `--` terminating systemd-run's options is required, not cosmetic:
   bwrap's first argument is `--proc`, which a permuting getopt would claim.
 - An undelegated controller accepts its property and ignores it — `CPUQuota=`
