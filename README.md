@@ -333,6 +333,10 @@ in
 pkgs.callPackage "${src}/src/package.nix" { }
 ```
 
+`extraTools` adds packages of your own to the toolset every sandbox has at
+`/run/current-system/sw/bin`: `{ extraTools = [ my-tool ]; }`. They are in reach
+of every agent, so nothing that only the host should run.
+
 Versions are published as GitHub releases, so update checkers can read
 `releases/latest`.
 

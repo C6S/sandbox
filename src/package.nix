@@ -53,6 +53,9 @@
   devenv,
   git,
   sandboxSrc ? ./.,
+  # More packages for the toolset below, for what a host wants in all its
+  # sandboxes but this repo cannot name, such as a private tool.
+  extraTools ? [ ],
 }:
 
 let
@@ -87,12 +90,13 @@ let
       nix
       devenv
       git
-    ];
+    ]
+    ++ extraTools;
   };
 in
 stdenv.mkDerivation {
   pname = "sandbox";
-  version = "0.7.0";
+  version = "0.8.0";
   src = sandboxSrc;
 
   nativeBuildInputs = [ makeWrapper ];
